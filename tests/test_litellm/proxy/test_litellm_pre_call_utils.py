@@ -27,6 +27,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     check_if_token_is_service_account,
     clean_headers,
+    get_chain_id_from_headers,
 )
 from litellm.types.utils import CredentialItem
 
@@ -2677,9 +2678,6 @@ def test_add_litellm_metadata_from_request_headers_explicit_header_beats_generic
 
 
 def test_get_chain_id_from_headers_generic_vendor_session_id():
-    """get_chain_id_from_headers picks up any x-<vendor>-session-id with a valid value."""
-    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
-
     assert (
         get_chain_id_from_headers(
             {"x-claude-code-session-id": "e96634a3-fa28-4083-b354-55542e2dca01"}
@@ -2699,6 +2697,194 @@ def test_get_chain_id_from_headers_generic_vendor_session_id():
         )
         == "explicit-id-value"
     )
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        (
+            {
+                "session-id": "codex-session-1234",
+                "x-codex-turn-metadata": "{}",
+            },
+            "codex-session-1234",
+        ),
+        (
+            {
+                "SeSsIoN-Id": "codex-session-5678",
+                "ThReAd-Id": "codex-thread-5678",
+            },
+            "codex-session-5678",
+        ),
+        (
+            {
+                "x-codex-turn-metadata": json.dumps(
+                    {
+                        "session_id": "metadata-session-1234",
+                        "thread_id": "metadata-thread-1234",
+                    }
+                )
+            },
+            "metadata-session-1234",
+        ),
+        (
+            {
+                "session-id": "invalid session",
+                "thread-id": "direct-thread-1234",
+                "x-codex-turn-metadata": json.dumps(
+                    {"thread_id": "metadata-thread-1234"}
+                ),
+            },
+            "direct-thread-1234",
+        ),
+        (
+            {
+                "x-codex-turn-metadata": json.dumps(
+                    {"thread_id": "metadata-thread-5678"}
+                )
+            },
+            "metadata-thread-5678",
+        ),
+    ],
+)
+def test_get_chain_id_from_headers_resolves_codex_session_metadata(
+    headers: dict[str, str],
+    expected: str,
+):
+    assert get_chain_id_from_headers(headers) == expected
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        (
+            {
+                "x-litellm-trace-id": "explicit-trace",
+                "x-litellm-session-id": "explicit-session",
+                "session-id": "codex-session-1234",
+                "thread-id": "codex-thread-1234",
+                "x-codex-turn-metadata": json.dumps(
+                    {
+                        "session_id": "metadata-session-1234",
+                        "thread_id": "metadata-thread-1234",
+                    }
+                ),
+                "x-vendor-session-id": "vendor-session-1234",
+            },
+            "explicit-trace",
+        ),
+        (
+            {
+                "x-litellm-session-id": "explicit-session",
+                "session-id": "codex-session-1234",
+                "thread-id": "codex-thread-1234",
+                "x-codex-turn-metadata": json.dumps(
+                    {"session_id": "metadata-session-1234"}
+                ),
+                "x-vendor-session-id": "vendor-session-1234",
+            },
+            "explicit-session",
+        ),
+        (
+            {
+                "session-id": "codex-session-1234",
+                "x-codex-turn-metadata": json.dumps(
+                    {"session_id": "metadata-session-1234"}
+                ),
+                "x-vendor-session-id": "vendor-session-1234",
+            },
+            "codex-session-1234",
+        ),
+        (
+            {
+                "x-codex-turn-metadata": json.dumps(
+                    {"session_id": "metadata-session-1234"}
+                ),
+                "x-vendor-session-id": "vendor-session-1234",
+            },
+            "metadata-session-1234",
+        ),
+    ],
+)
+def test_get_chain_id_from_headers_preserves_codex_precedence(
+    headers: dict[str, str],
+    expected: str,
+):
+    assert get_chain_id_from_headers(headers) == expected
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"session-id": "unrelated-session-1234"},
+        {"thread-id": "unrelated-thread-1234"},
+        {"x-codex-turn-metadata": "not-json"},
+        {"x-codex-turn-metadata": " " * (16 * 1024 + 1)},
+        {
+            "x-codex-turn-metadata": json.dumps(
+                {
+                    "session_id": "metadata-session-1234",
+                    "unknown": "é" * 9000,
+                },
+                ensure_ascii=False,
+            )
+        },
+        {"x-codex-turn-metadata": json.dumps(["metadata-session-1234"])},
+        {"x-codex-turn-metadata": json.dumps({})},
+        {"x-codex-turn-metadata": json.dumps({"session_id": None})},
+        {"x-codex-turn-metadata": json.dumps({"session_id": 12345678})},
+        {"x-codex-turn-metadata": json.dumps({"session_id": "short"})},
+        {
+            "x-codex-turn-metadata": json.dumps(
+                {"session_id": "metadata session 1234"}
+            )
+        },
+        {
+            "x-codex-turn-metadata": json.dumps(
+                {"session_id": "s" * 257, "thread_id": "short"}
+            )
+        },
+    ],
+)
+def test_get_chain_id_from_headers_ignores_invalid_codex_metadata(
+    headers: dict[str, str],
+):
+    assert get_chain_id_from_headers(headers) is None
+
+
+@pytest.mark.parametrize("length", [8, 256])
+def test_get_chain_id_from_headers_accepts_codex_identifier_boundaries(length: int):
+    session_id = "s" * length
+    assert (
+        get_chain_id_from_headers(
+            {
+                "session-id": session_id,
+                "x-codex-turn-metadata": "{}",
+            }
+        )
+        == session_id
+    )
+
+
+def test_add_litellm_metadata_from_request_headers_propagates_codex_chain_id():
+    data = {"metadata": {}}
+    LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+        headers={
+            "session-id": "codex-session-1234",
+            "thread-id": "codex-thread-1234",
+        },
+        data=data,
+        _metadata_variable_name="metadata",
+    )
+
+    assert data == {
+        "metadata": {
+            "trace_id": "codex-session-1234",
+            "session_id": "codex-session-1234",
+        },
+        "litellm_session_id": "codex-session-1234",
+        "litellm_trace_id": "codex-session-1234",
+    }
 
 
 def test_get_internal_user_header_from_mapping_returns_expected_header():

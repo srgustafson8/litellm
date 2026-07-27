@@ -6,6 +6,8 @@ import pytest
 
 from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
 from litellm.types.llms.openai import ResponsesAPIResponse
 
 
@@ -737,6 +739,35 @@ class TestLangfuseOtelResponsesAPI:
 
             for expected_call in expected_calls:
                 mock_safe_set_attribute.assert_any_call(*expected_call)
+
+    def test_codex_session_header_maps_to_langfuse_session_attribute(self):
+        data = {"metadata": {}}
+        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+            headers={
+                "session-id": "codex-session-1234",
+                "thread-id": "codex-thread-1234",
+            },
+            data=data,
+            _metadata_variable_name="metadata",
+        )
+        kwargs = {
+            "call_type": "responses",
+            "litellm_params": {"metadata": data["metadata"]},
+        }
+        mock_span = MagicMock()
+
+        with patch(
+            "litellm.integrations.arize._utils.safe_set_attribute"
+        ) as mock_safe_set_attribute:
+            LangfuseOtelLogger._set_langfuse_specific_attributes(
+                mock_span, kwargs, {}
+            )
+
+        mock_safe_set_attribute.assert_any_call(
+            mock_span,
+            LangfuseSpanAttributes.SESSION_ID.value,
+            "codex-session-1234",
+        )
 
     def test_responses_api_with_output(self):
         """Test Langfuse OTEL logger with Responses API output (reasoning + message)."""

@@ -7,7 +7,7 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from fastapi import HTTPException, Request
-from pydantic import ValidationError as PydanticValidationError
+from pydantic import TypeAdapter, ValidationError as PydanticValidationError
 from starlette.datastructures import Headers
 
 import litellm
@@ -48,6 +48,9 @@ _EXPLICIT_SESSION_HEADERS = frozenset({"x-litellm-trace-id", "x-litellm-session-
 # Session-id values must be non-empty strings of alphanumerics, hyphens, or underscores
 # (covers UUIDs and most common session-id formats).
 _SESSION_ID_VALUE_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
+_CODEX_SESSION_ID_VALUE_RE = re.compile(r"^[a-zA-Z0-9_-]{8,256}$")
+_CODEX_TURN_METADATA_MAX_LENGTH = 16 * 1024
+_CODEX_TURN_METADATA_ADAPTER = TypeAdapter(dict[str, object])
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -425,6 +428,51 @@ def _extract_generic_session_id_from_headers(
     return None
 
 
+def _validated_codex_identifier(value: object) -> str | None:
+    if isinstance(value, str) and _CODEX_SESSION_ID_VALUE_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _parse_codex_turn_metadata(raw_metadata: object) -> dict[str, object]:
+    if not isinstance(raw_metadata, str):
+        return {}
+    try:
+        raw_metadata_length = len(raw_metadata.encode("utf-8"))
+    except UnicodeEncodeError:
+        return {}
+    if raw_metadata_length > _CODEX_TURN_METADATA_MAX_LENGTH:
+        return {}
+    try:
+        return _CODEX_TURN_METADATA_ADAPTER.validate_json(raw_metadata)
+    except (PydanticValidationError, RecursionError):
+        return {}
+
+
+def _extract_codex_session_id_from_headers(
+    normalized_headers: Dict[str, str],
+) -> str | None:
+    has_codex_metadata = "x-codex-turn-metadata" in normalized_headers
+    has_direct_codex_pair = "session-id" in normalized_headers and "thread-id" in normalized_headers
+    if not has_codex_metadata and not has_direct_codex_pair:
+        return None
+
+    direct_session_id = _validated_codex_identifier(normalized_headers.get("session-id"))
+    if direct_session_id is not None:
+        return direct_session_id
+
+    turn_metadata = _parse_codex_turn_metadata(normalized_headers.get("x-codex-turn-metadata"))
+    metadata_session_id = _validated_codex_identifier(turn_metadata.get("session_id"))
+    if metadata_session_id is not None:
+        return metadata_session_id
+
+    direct_thread_id = _validated_codex_identifier(normalized_headers.get("thread-id"))
+    if direct_thread_id is not None:
+        return direct_thread_id
+
+    return _validated_codex_identifier(turn_metadata.get("thread_id"))
+
+
 def get_chain_id_from_headers(headers: Optional[Dict[str, str]]) -> Optional[str]:
     """
     Extract chain id for call chaining from request headers.
@@ -432,7 +480,8 @@ def get_chain_id_from_headers(headers: Optional[Dict[str, str]]) -> Optional[str
     Priority order:
     1. ``x-litellm-trace-id`` (explicit, highest priority)
     2. ``x-litellm-session-id`` (explicit)
-    3. Any ``x-<vendor>-session-id`` header whose value looks like a session id
+    3. Codex session metadata
+    4. Any ``x-<vendor>-session-id`` header whose value looks like a session id
        (alphanumeric / UUID, at least 8 chars).  E.g. ``x-claude-code-session-id``.
 
     Header keys are matched case-insensitively so this works with raw header
@@ -447,6 +496,7 @@ def get_chain_id_from_headers(headers: Optional[Dict[str, str]]) -> Optional[str
     return (
         normalized.get("x-litellm-trace-id")
         or normalized.get("x-litellm-session-id")
+        or _extract_codex_session_id_from_headers(normalized)
         or _extract_generic_session_id_from_headers(normalized)
     )
 
